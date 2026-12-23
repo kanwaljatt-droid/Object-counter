@@ -1,0 +1,324 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Object Counter</title>
+<style>
+  :root { --bg:#17232e; --panel:#223341; --text:#f2f5f7; --muted:#a9bac7; --mark:#ffd23f; }
+  * { box-sizing:border-box; }
+  body { margin:0 auto; max-width:560px; padding:12px; background:var(--bg); color:var(--text); font:16px/1.4 system-ui,sans-serif; }
+  h1 { font-size:20px; margin:0 0 8px; }
+  #stage { position:relative; margin:0 auto; width:100%; aspect-ratio:4/3; background:#000; border-radius:8px; overflow:hidden; }
+  video, #overlay { position:absolute; inset:0; width:100%; height:100%; }
+  #status { margin:8px 0; min-height:22px; color:var(--muted); }
+  progress { width:100%; height:6px; accent-color:var(--mark); }
+  .row { display:flex; gap:8px; margin:8px 0; }
+  button { flex:1; min-height:46px; border:0; border-radius:8px; background:var(--panel); color:var(--text); font:inherit; }
+  button.main, button[aria-pressed="true"] { background:var(--mark); color:#111; font-weight:700; }
+  button:disabled { opacity:.4; }
+  #total { font-size:64px; font-weight:800; line-height:1; color:var(--mark); font-variant-numeric:tabular-nums; }
+  ul { list-style:none; padding:0; margin:8px 0; }
+  li { display:flex; justify-content:space-between; padding:10px 0; border-bottom:1px solid var(--panel); text-transform:capitalize; }
+  label { display:block; margin:12px 0; }
+  input[type=range] { width:100%; accent-color:var(--mark); }
+  small { color:var(--muted); }
+</style>
+</head>
+<body>
+<h1>Object Counter</h1>
+<div id="stage">
+  <video id="video" playsinline muted></video>
+  <canvas id="overlay"></canvas>
+</div>
+<div id="status" role="status">Loading…</div>
+<progress id="progress" max="100" value="5"></progress>
+
+<div class="row">
+  <button id="start" class="main">Start camera</button>
+  <button id="stop" disabled>Stop camera</button>
+</div>
+<div class="row">
+  <button id="pause" disabled>Pause</button>
+  <button id="switch" disabled>Switch camera</button>
+  <button id="capture" disabled>Capture image</button>
+</div>
+<div class="row">
+  <button id="liveBtn" aria-pressed="true">Live count</button>
+  <button id="cumBtn" aria-pressed="false">Cumulative count</button>
+</div>
+
+<div id="total">0</div>
+<div id="caption">objects visible now</div>
+<ul id="list"></ul>
+<div class="row"><button id="reset">Reset counter</button></div>
+
+<label>Minimum confidence: <b id="confText">55%</b>
+  <input id="conf" type="range" min="30" max="90" value="55">
+</label>
+<small>Video is processed on this phone and is not uploaded. The model recognises 80 everyday object types.</small>
+
+<script>
+/* TRACKER-START */
+// Follows each object from frame to frame and gives it an ID, so it is counted once.
+class Tracker {
+  constructor() { this.reset(); }
+  reset() { this.tracks = []; this.nextId = 1; this.totals = {}; }
+  forget() { this.tracks = []; }                        // keep totals, drop positions
+  shift(ms) { this.tracks.forEach(t => t.lastSeen += ms); } // used after a pause
+
+  static match(a, b) {                                  // boxes are [x, y, width, height]
+    const w = Math.max(0, Math.min(a[0]+a[2], b[0]+b[2]) - Math.max(a[0], b[0]));
+    const h = Math.max(0, Math.min(a[1]+a[3], b[1]+b[3]) - Math.max(a[1], b[1]));
+    const iou = w*h / (a[2]*a[3] + b[2]*b[3] - w*h);
+    const dist = Math.hypot(a[0]+a[2]/2 - b[0]-b[2]/2, a[1]+a[3]/2 - b[1]-b[3]/2);
+    const near = 1 - dist / (0.7 * Math.max(a[2], a[3]));
+    const size = (a[2]*a[3]) / (b[2]*b[3]);
+    if (size < 0.35 || size > 2.8 || (iou < 0.2 && near <= 0)) return 0;
+    return iou + Math.max(0, near);
+  }
+
+  update(detections, now) {
+    // Forget objects not seen for 2 s; unconfirmed ones after 0.7 s
+    this.tracks = this.tracks.filter(t => now - t.lastSeen < (t.counted ? 2000 : 700));
+    const pairs = [];
+    detections.forEach((d, i) => this.tracks.forEach(t => {
+      const s = t.cls === d.class ? Tracker.match(t.box, d.bbox) : 0;
+      if (s > 0) pairs.push({ s, i, t });
+    }));
+    pairs.sort((a, b) => b.s - a.s);
+    const usedD = new Set(), usedT = new Set();
+    const see = (t, d) => {
+      t.box = d.bbox; t.score = d.score; t.lastSeen = now; t.hits++;
+      if (!t.counted && t.hits >= 3) {                  // 3 sightings filters out flickers
+        t.counted = true;
+        t.id = this.nextId++;
+        this.totals[t.cls] = (this.totals[t.cls] || 0) + 1;
+      }
+    };
+    for (const p of pairs) {
+      if (usedD.has(p.i) || usedT.has(p.t)) continue;
+      usedD.add(p.i); usedT.add(p.t); see(p.t, detections[p.i]);
+    }
+    detections.forEach((d, i) => {
+      if (usedD.has(i)) return;
+      const t = { cls: d.class, hits: 0, counted: false };
+      see(t, d); this.tracks.push(t);
+    });
+  }
+
+  visible(now) { return this.tracks.filter(t => t.counted && now - t.lastSeen < 600); }
+}
+/* TRACKER-END */
+
+const $ = id => document.getElementById(id);
+const video = $('video'), overlay = $('overlay'), ctx = overlay.getContext('2d');
+const tracker = new Tracker();
+let model = null, stream = null, timer = null, busy = false;
+let paused = false, pausedAt = 0, mode = 'live', facing = 'environment', session = 0;
+
+const say = text => $('status').textContent = text;
+
+function addScript(src) {
+  return new Promise((resolve, reject) => {
+    const s = document.createElement('script');
+    s.src = src; s.onload = resolve; s.onerror = () => reject(new Error('Could not download ' + src));
+    document.head.appendChild(s);
+  });
+}
+
+async function loadModel() {
+  const step = (value, text) => { $('progress').value = value; say(text); };
+  try {
+    step(10, 'Step 1 of 3: loading AI library…');
+    await addScript('https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js');
+    await addScript('https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3/dist/coco-ssd.min.js');
+    step(40, 'Step 2 of 3: downloading detection model…');
+    await tf.ready();
+    const loaded = await cocoSsd.load({ base: 'lite_mobilenet_v2' });
+    step(80, 'Step 3 of 3: warming up…');
+    const blank = document.createElement('canvas'); blank.width = blank.height = 300;
+    await loaded.detect(blank);
+    model = loaded;
+    $('progress').hidden = true;
+    say(stream ? 'Detecting.' : 'Ready. Tap Start camera.');
+    schedule(0);
+  } catch (e) {
+    console.error(e);
+    say('The AI model did not load. Check your internet connection, then reload the page.');
+  }
+}
+
+function buttons() {
+  $('start').disabled = !!stream;
+  for (const id of ['stop', 'pause', 'switch', 'capture']) $(id).disabled = !stream;
+  $('pause').textContent = paused ? 'Resume' : 'Pause';
+}
+
+async function startCamera() {
+  if (!navigator.mediaDevices?.getUserMedia) {
+    say('Camera unavailable. Open this page over https:// in Chrome.');
+    return;
+  }
+  const mine = ++session;
+  $('start').disabled = $('switch').disabled = true;
+  say('Opening camera…');
+  try {
+    const s = await navigator.mediaDevices.getUserMedia({
+      audio: false,
+      video: { facingMode: { ideal: facing }, width: { ideal: 640 }, height: { ideal: 480 } }
+    });
+    if (mine !== session) { s.getTracks().forEach(t => t.stop()); return; }
+    stream = s;
+    video.srcObject = s;
+    await video.play();
+    s.getVideoTracks()[0].onended = () => { stopCamera(); say('Camera disconnected. Tap Start camera.'); };
+    paused = false;
+    fitStage();
+    say(model ? 'Detecting.' : 'Camera on. Waiting for the model…');
+    schedule(0);
+  } catch (e) {
+    stopCamera();
+    say({
+      NotAllowedError: 'Camera blocked. Tap the icon left of the address bar, allow Camera, then try again.',
+      NotFoundError: 'No camera was found on this device.',
+      NotReadableError: 'The camera is busy. Close other camera apps and try again.'
+    }[e.name] || 'Camera error: ' + e.message);
+  }
+  buttons();
+}
+
+function stopCamera() {
+  session++;
+  clearTimeout(timer);
+  stream?.getTracks().forEach(t => t.stop());
+  stream = null; video.srcObject = null; paused = false;
+  tracker.forget();
+  ctx.clearRect(0, 0, overlay.width, overlay.height);
+  buttons(); showCounts();
+}
+
+// Match the screen box to the camera's shape so the boxes line up
+function fitStage() {
+  const w = video.videoWidth, h = video.videoHeight;
+  if (!w) return;
+  overlay.width = w; overlay.height = h;
+  $('stage').style.aspectRatio = `${w}/${h}`;
+  $('stage').style.maxWidth = `${60 * w / h}vh`;
+}
+video.addEventListener('resize', () => { fitStage(); tracker.forget(); });
+
+function schedule(ms) { clearTimeout(timer); timer = setTimeout(detect, ms); }
+
+async function detect() {
+  if (!model || !stream || paused || document.hidden || busy) return;
+  busy = true;
+  const mine = session, started = performance.now();
+  try {
+    const found = await model.detect(video, 40, $('conf').value / 100);
+    if (mine === session && !paused) {
+      tracker.update(found, performance.now());
+      draw(); showCounts();
+    }
+  } catch (e) {
+    console.error(e);
+    say('Detection failed. Stop the camera and start it again.');
+  }
+  busy = false;
+  const took = performance.now() - started;
+  schedule(Math.max(60, 200 - took, took * 0.5)); // at most 5 per second; rest on slow phones
+}
+
+function draw() {
+  ctx.clearRect(0, 0, overlay.width, overlay.height);
+  const size = Math.max(14, overlay.width / 32);
+  ctx.lineWidth = 3; ctx.font = `bold ${size}px sans-serif`; ctx.textBaseline = 'top';
+  for (const t of tracker.visible(performance.now())) {
+    const [x, y, w, h] = t.box;
+    const label = `${t.cls} #${t.id} ${Math.round(t.score * 100)}%`;
+    const tw = ctx.measureText(label).width + 8;
+    const lx = Math.max(0, Math.min(x, overlay.width - tw)), ly = Math.max(0, y - size - 6);
+    ctx.strokeStyle = ctx.fillStyle = '#ffd23f';
+    ctx.strokeRect(x, y, w, h);
+    ctx.fillRect(lx, ly, tw, size + 6);
+    ctx.fillStyle = '#111';
+    ctx.fillText(label, lx + 4, ly + 3);
+  }
+}
+
+function currentCounts() {
+  if (mode === 'cumulative') return tracker.totals;
+  const counts = {};
+  for (const t of tracker.visible(performance.now())) counts[t.cls] = (counts[t.cls] || 0) + 1;
+  return counts;
+}
+
+function showCounts() {
+  const entries = Object.entries(currentCounts()).sort((a, b) => b[1] - a[1]);
+  $('total').textContent = entries.reduce((sum, e) => sum + e[1], 0);
+  $('caption').textContent = mode === 'live' ? 'objects visible now' : 'objects counted this session';
+  $('list').replaceChildren(...entries.map(([name, n]) => {
+    const li = document.createElement('li');
+    li.innerHTML = `<span>${name}</span><b>${n}</b>`;
+    return li;
+  }));
+}
+
+function setMode(m) {
+  mode = m;
+  $('liveBtn').setAttribute('aria-pressed', m === 'live');
+  $('cumBtn').setAttribute('aria-pressed', m === 'cumulative');
+  showCounts();
+}
+
+function togglePause() {
+  paused = !paused;
+  if (paused) { pausedAt = performance.now(); clearTimeout(timer); video.pause(); say('Paused.'); }
+  else { tracker.shift(performance.now() - pausedAt); video.play(); say('Detecting.'); schedule(0); }
+  buttons();
+}
+
+function capture() {
+  if (!video.videoWidth) return;
+  const c = document.createElement('canvas');
+  c.width = video.videoWidth; c.height = video.videoHeight;
+  const g = c.getContext('2d');
+  g.drawImage(video, 0, 0);
+  g.drawImage(overlay, 0, 0);
+  const text = `${mode === 'live' ? 'Visible' : 'Counted'}: ${$('total').textContent}`;
+  g.font = 'bold 24px sans-serif';
+  g.fillStyle = '#000'; g.fillRect(0, c.height - 38, g.measureText(text).width + 20, 38);
+  g.fillStyle = '#fff'; g.fillText(text, 10, c.height - 11);
+  c.toBlob(blob => {
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = `count-${Date.now()}.jpg`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+    say('Image saved to Downloads.');
+  }, 'image/jpeg', 0.92);
+}
+
+$('start').onclick = startCamera;
+$('stop').onclick = () => { stopCamera(); say('Camera stopped.'); };
+$('pause').onclick = togglePause;
+$('switch').onclick = () => {
+  facing = facing === 'environment' ? 'user' : 'environment';
+  stopCamera(); startCamera();
+};
+$('capture').onclick = capture;
+$('liveBtn').onclick = () => setMode('live');
+$('cumBtn').onclick = () => setMode('cumulative');
+$('reset').onclick = () => { tracker.reset(); ctx.clearRect(0, 0, overlay.width, overlay.height); showCounts(); };
+$('conf').oninput = e => $('confText').textContent = e.target.value + '%';
+// Stop working while the screen is off or another tab is open
+document.addEventListener('visibilitychange', () => {
+  if (!stream || paused) return;
+  if (document.hidden) togglePause();
+});
+
+buttons();
+loadModel();
+</script>
+</body>
+</html>
